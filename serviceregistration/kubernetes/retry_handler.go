@@ -128,7 +128,12 @@ func (r *retryHandler) Notify(patch *client.Patch) {
 			r.logger.Warn(fmt.Sprintf("unable to update state for %s due to %s, will retry", patch.Path, err.Error()))
 		}
 		r.patchesToRetry[patch.Path] = patch
+		return
 	}
+
+	// This patch is now the last known state for the label. Drop any older
+	// patch for the same path, or the next retry would overwrite it.
+	delete(r.patchesToRetry, patch.Path)
 }
 
 // setInitialStateInternal sets the initial state remotely. This should be

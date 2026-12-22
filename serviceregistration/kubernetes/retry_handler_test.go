@@ -433,3 +433,60 @@ func TestRetryHandlerAPIConnectivityProblemsNotifications(t *testing.T) {
 		t.Fatal("expected true")
 	}
 }
+
+// TestRetryHandlerNotifySupersedesPendingRetry ensures that once a patch has
+// been applied, an older patch for the same label that failed earlier isn't
+// retried on top of it.
+func TestRetryHandlerNotifySupersedesPendingRetry(t *testing.T) {
+	testState, testConf, closeFunc := kubetest.Server(t)
+	defer closeFunc()
+	defer kubetest.ReturnGatewayTimeouts.Store(false)
+
+	client.Scheme = testConf.ClientScheme
+	client.TokenFile = testConf.PathToTokenFile
+	client.RootCAFile = testConf.PathToRootCAFile
+	t.Setenv(client.EnvVarKubernetesServiceHost, testConf.ServiceHost)
+	t.Setenv(client.EnvVarKubernetesServicePort, testConf.ServicePort)
+
+	// Don't let the client itself retry the gateway timeouts for minutes.
+	retryMax := client.RetryMax
+	client.RetryMax = 0
+	defer func() { client.RetryMax = retryMax }()
+
+	logger := hclog.NewNullLogger()
+	c, err := client.New(logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	r := &retryHandler{
+		logger:          logger,
+		namespace:       kubetest.ExpectedNamespace,
+		podName:         kubetest.ExpectedPodName,
+		initialStateSet: true,
+		patchesToRetry:  make(map[string]*client.Patch),
+		client:          c,
+	}
+	activePath := pathToLabels + labelActive
+	sealedPath := pathToLabels + labelSealed
+
+	// Kubernetes is unavailable while the node steps down.
+	kubetest.ReturnGatewayTimeouts.Store(true)
+	r.Notify(&client.Patch{Operation: client.Replace, Path: activePath, Value: "false"})
+	r.Notify(&client.Patch{Operation: client.Replace, Path: sealedPath, Value: "false"})
+	if len(r.patchesToRetry) != 2 {
+		t.Fatalf("expected 2 patches to retry, got: %d", len(r.patchesToRetry))
+	}
+
+	// Kubernetes recovers and the node becomes active before the next retry.
+	kubetest.ReturnGatewayTimeouts.Store(false)
+	r.Notify(&client.Patch{Operation: client.Replace, Path: activePath, Value: "true"})
+	r.updateState()
+
+	if got := testState.Get(activePath)["value"]; got != "true" {
+		t.Fatalf("expected %s to stay \"true\" after the retry, got: %v", activePath, got)
+	}
+	if got := testState.Get(sealedPath)["value"]; got != "false" {
+		t.Fatalf("expected the pending patch for %s to be retried, got: %v", sealedPath, got)
+	}
+}
